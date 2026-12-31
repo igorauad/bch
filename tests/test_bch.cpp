@@ -539,6 +539,53 @@ BOOST_AUTO_TEST_CASE(test_bch_encode_decode_u8_array)
     }
 }
 
+BOOST_AUTO_TEST_CASE(test_bch_decode_u8_array_with_verification)
+{
+    gf2_poly_u64 prim_poly(0b10000011); // x^7 + x + 1
+    galois_field gf(prim_poly);
+    bch_codec<uint64_t, uint64_t> codec(&gf, /*t=*/1, /*n=*/32, bch_variant::even_weight);
+
+    const u8_vector_t msg{ 0x12, 0x34, 0x56 };
+    u8_vector_t codeword(codec.get_n() / 8);
+    codec.encode(msg.data(), codeword.data());
+
+    u8_vector_t decoded_msg(codec.get_k() / 8);
+    int n_corrected = codec.decode(codeword.data(), decoded_msg.data(), /*verify=*/true);
+
+    // An error-free codeword should return the original message with zero corrections.
+    BOOST_CHECK_EQUAL(n_corrected, 0);
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        msg.begin(), msg.end(), decoded_msg.begin(), decoded_msg.end());
+
+    // Flip a message bit and a parity bit in separate cases. Both should return one
+    // correction and recover the original message.
+    const uint32_t first_parity_bit = codec.get_k();
+    for (uint32_t bit_idx : { 0U, first_parity_bit }) {
+        BOOST_TEST_CONTEXT("Single-bit error at index " << bit_idx)
+        {
+            auto received = codeword;
+            flip_bit(received, bit_idx);
+            n_corrected =
+                codec.decode(received.data(), decoded_msg.data(), /*verify=*/true);
+            BOOST_CHECK_EQUAL(n_corrected, 1);
+            BOOST_CHECK_EQUAL_COLLECTIONS(
+                msg.begin(), msg.end(), decoded_msg.begin(), decoded_msg.end());
+        }
+    }
+
+    // Flip x^0 and x^1 in the parity byte (buffer bit indices 24 and 25).
+    // The field polynomial gives alpha^7 = 1 + alpha, so the two errors look
+    // like a single error at x^7 to the t=1 BCH locator. The proposed flip at
+    // x^7 would leave three bits flipped relative to the original even-weight
+    // codeword. The resulting word would have odd weight, so decode() should
+    // return -1 with verification enabled.
+    auto received = codeword;
+    flip_bit(received, first_parity_bit);
+    flip_bit(received, first_parity_bit + 1);
+    n_corrected = codec.decode(received.data(), decoded_msg.data(), /*verify=*/true);
+    BOOST_CHECK_EQUAL(n_corrected, -1);
+}
+
 BOOST_AUTO_TEST_CASE(test_bch_correct_single_bit_errors)
 {
     typedef uint64_t T;

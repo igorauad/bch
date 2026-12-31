@@ -423,19 +423,14 @@ void correct_errors(T& codeword,
  * @brief Correct errors in the given codeword.
  *
  * @tparam T GF(2^m) element type.
- * @param decoded_msg Pointer to the k/8 bytes message extracted from the systematic part
- * of the codeword u8 array in network byte order.
+ * @param bytes Pointer to the first k/8 bytes of the codeword in network byte order.
  * @param n Codeword length in bits.
- * @param k Message length in bits.
+ * @param k Number of leading bits in the buffer. Use n to also correct parity bits.
  * @param gf Reference Galois field.
  * @param numbers Error location numbers.
- * @note Unlike the alternative implementation based on T-typed codewords, this
- * implementation (based on u8 arrays) corrects the k-bit message part only while ignoring
- * errors in the parity bits. The main motivation for this approach is the ability to
- * modify the decoded message in place with no need for changing the codeword array.
  */
 template <typename T>
-void correct_errors(u8_ptr_t decoded_msg,
+void correct_errors(u8_ptr_t bytes,
                     uint32_t n,
                     uint32_t k,
                     const galois_field<T>* gf,
@@ -444,19 +439,17 @@ void correct_errors(u8_ptr_t decoded_msg,
     for (const T& number : numbers) {
         // Same as above but taking the network byte order into account. When interpreting
         // the codeword as a polynomial over GF(2), the first bit in the first byte of the
-        // array pointed by decoded_msg is the highest-order coefficient (multiplying
-        // x^(n-1)) and the last valid bit in the array is the coefficient of x^(n-k). The
-        // lower n-k coefficients from x^(n-k-1) down to x^0 are the parity bits, which
-        // should not be in the array pointed by the decoded_msg argument.
+        // buffer is the coefficient of x^(n-1), and the last bit in the buffer is
+        // the coefficient of x^(n-k).
         uint32_t bit_idx = gf->get_exponent(number);
         if (bit_idx >= n) // should be up to n -1 only
             throw std::runtime_error("Error location number out of range");
-        if (bit_idx < (n - k)) // error in the parity bits (no need to correct)
+        if (bit_idx < (n - k)) // error outside the buffer
             continue;
         uint32_t bit_idx_net_order = n - 1 - bit_idx;
         uint32_t byte_idx = bit_idx_net_order / 8;
         uint32_t bit_idx_in_byte = 7 - (bit_idx_net_order % 8);
-        decoded_msg[byte_idx] ^= static_cast<unsigned char>(1) << bit_idx_in_byte;
+        bytes[byte_idx] ^= static_cast<unsigned char>(1) << bit_idx_in_byte;
     }
 }
 
@@ -512,30 +505,24 @@ int bch_codec<T, P>::decode(u8_cptr_t codeword, u8_ptr_t decoded_msg, bool verif
     assert_byte_aligned_n_k(m_n, m_k);
     memcpy(decoded_msg, codeword, m_k_bytes); // systematic bytes
     const auto s = syndrome(codeword);
-    if (s.size() > 0) { // an empty syndrome means no errors
-        const auto poly = err_loc_polynomial(s);
-        const auto numbers = err_loc_numbers(poly);
-        correct_errors(decoded_msg, m_n, m_k, m_gf, numbers);
-        // Check the number of corrected bits or uncorrectable errors
-        int corrected_bits;
-        if (poly.degree() != static_cast<int>(numbers.size())) {
-            corrected_bits = -1; // not all errors located
-        } else {
-            // not necessarily all errors corrected
-            if (verify) {
-                // Double check the post-correction syndrome to be more precise
-                // about uncorrectable errors
-                const auto post_corr_syndrome = syndrome(codeword);
-                corrected_bits = post_corr_syndrome.empty() ? numbers.size() : -1;
-            } else {
-                // Less accurate: assume no uncorrectable errors
-                corrected_bits = numbers.size();
-            }
-        }
-        return corrected_bits;
-    } else {
+    if (s.empty())
         return 0;
+
+    const auto poly = err_loc_polynomial(s);
+    const auto numbers = err_loc_numbers(poly);
+    const int n_located = static_cast<int>(numbers.size());
+    const bool found_all_roots = poly.degree() == n_located;
+
+    if (verify && found_all_roots) {
+        // Verification needs the corrected parity bits as well as the corrected message.
+        u8_vector_t corrected(codeword, codeword + m_n_bytes);
+        correct_errors(corrected.data(), m_n, m_n, m_gf, numbers);
+        memcpy(decoded_msg, corrected.data(), m_k_bytes);
+        return syndrome(corrected.data()).empty() ? n_located : -1;
     }
+
+    correct_errors(decoded_msg, m_n, m_k, m_gf, numbers);
+    return found_all_roots ? n_located : -1;
 }
 
 /********** Explicit Instantiations **********/
